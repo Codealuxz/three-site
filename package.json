@@ -1,0 +1,51 @@
+{
+  "name": "three-site",
+  "version": "1.0.0",
+  "description": "Three.js taillé pour les sites : build allégé par un plugin esbuild, et un renderer qui s'adapte à la machine (qualité, résolution, ombres, image de repli).",
+  "type": "module",
+  "exports": {
+    ".": "./runtime.js",
+    "./runtime": "./runtime.js",
+    "./plugin": "./plugin.js"
+  },
+  "files": [
+    "plugin.js",
+    "runtime.js"
+  ],
+  "scripts": {
+    "test": "node test/governor.mjs",
+    "demo": "node examples/demo/build.mjs",
+    "readme": "node docs/readme/build.mjs"
+  },
+  "keywords": [
+    "three",
+    "threejs",
+    "webgl",
+    "esbuild",
+    "performance",
+    "adaptive-quality"
+  ],
+  "author": "Codealuxz",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Codealuxz/three-site.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "peerDependencies": {
+    "esbuild": ">=0.20.0",
+    "three": "^0.187.0"
+  },
+  "peerDependenciesMeta": {
+    "esbuild": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2",
+    "three": "^0.187.0"
+  },
+  "packageManager": "pnpm@12.29.0"
+}
