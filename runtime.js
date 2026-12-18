@@ -122,7 +122,9 @@ void main() {
 		c = clamp((c + (a + b + d + f) * weight) / (1.0 + 4.0 * weight), lo, hi);
 	}
 	gl_FragColor = vec4(c, center.a);
+	#ifndef DISPLAY_OUTPUT
 	#include <colorspace_fragment>
+	#endif
 }`;
 
 function createUpscaler(renderer, samples) {
@@ -150,6 +152,14 @@ function createUpscaler(renderer, samples) {
 		camera,
 		resize(width, height) {
 			if (target.width !== width || target.height !== height) target.setSize(width, height);
+		},
+		// shaders maison qui écrivent déjà des couleurs d'écran : recopie telle quelle, sans tonalité ni sRGB
+		setDisplayOutput(display) {
+			if (material.toneMapped === !display) return;
+			material.toneMapped = !display;
+			if (display) material.defines.DISPLAY_OUTPUT = '';
+			else delete material.defines.DISPLAY_OUTPUT;
+			material.needsUpdate = true;
 		},
 		present(scale) {
 			material.uniforms.tSource.value = target.texture;
@@ -419,6 +429,9 @@ const SHADOW_LOD_BUILDERS = {
 	TorusKnotGeometry: (p, f) => [p.radius, p.tube, fewer(p.tubularSegments, f, 48), fewer(p.radialSegments, f, 6), p.p, p.q],
 };
 const lowPolyCache = new WeakMap();
+
+// ShaderMaterial sans conversion de sortie : il écrit lui-même les couleurs d'écran, dans une texture comme à l'écran
+const writesDisplayColors = (material) => material.isShaderMaterial && !material.fragmentShader.includes('colorspace_fragment');
 const boxSize = new Vector3();
 
 function lowPolyGeometry(geometry) {
@@ -480,7 +493,7 @@ export function createSiteRenderer({
 
 	const gpu = probeGPU();
 	const tier = forceTier ?? pickTier(gpu);
-	const state = { tier, gpu, pixelRatio: 1, maxPixelRatio: 1, frames: 0, fallback: null, mode, level: 0, levels: 1, shadowRate: 1, shadowScale: 1, shadowProxies: 0, transmissionScale: 1, upscaling: false };
+	const state = { tier, gpu, pixelRatio: 1, maxPixelRatio: 1, frames: 0, fallback: null, mode, level: 0, levels: 1, shadowRate: 1, shadowScale: 1, shadowProxies: 0, transmissionScale: 1, upscaling: false, colorMode: 'linear' };
 	const noop = { renderer: null, state, start() {}, render() {}, async prepare() {}, setLevel() {}, invalidate() {}, dispose() {} };
 
 	if (tier === 'none') {
@@ -530,8 +543,12 @@ export function createSiteRenderer({
 	let levels = null;
 	let sceneAware = false;
 	let upscaler = null;
-	// avec site.render, la résolution baisse dans une texture agrandie ensuite : le canvas ne change jamais de taille
-	const canUpscale = renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float');
+	// avec site.render, la résolution baisse dans une texture agrandie ensuite : le canvas ne change jamais de taille.
+	// Sauf en rendu logiciel : chaque lecture de texture y coûte du CPU, la passe plein écran mange plus qu'elle ne rend
+	// (mesuré : 6 à 20 FPS avec, 25 à 41 sans), on réduit alors le canvas lui-même
+	const canUpscale = !gpu.software && (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'));
+	// le MSAA de la texture suit celui du canvas, même imposé par rendererOptions (alphaToCoverage en dépend)
+	const upscaleSamples = renderer.getContext().getContextAttributes()?.antialias ? 4 : 0;
 
 	// Redimensionner le canvas efface son contenu : on ne le fait qu'au début d'une image, juste avant de la dessiner
 	function applyPendingSize() {
@@ -668,7 +685,15 @@ export function createSiteRenderer({
 		lastScanFrame = state.frames;
 		shadowLights.length = 0;
 		const candidates = [];
+		let displayMaterials = 0;
+		let linearMaterials = 0;
 		scene.traverse((object) => {
+			if (object.material && !object.userData.threeSiteProxy) {
+				for (const material of Array.isArray(object.material) ? object.material : [object.material]) {
+					if (writesDisplayColors(material)) displayMaterials += 1;
+					else linearMaterials += 1;
+				}
+			}
 			if (object.isLight && object.shadow) {
 				let info = lightInfo.get(object);
 				if (!info) {
@@ -682,6 +707,8 @@ export function createSiteRenderer({
 		});
 		candidates.forEach(addShadowProxy);
 		state.shadowProxies = proxies.size;
+		// les deux sortes à la fois : aucune recopie ne convient aux deux, la résolution baisse alors sur le canvas
+		state.colorMode = displayMaterials && linearMaterials ? 'mixed' : displayMaterials ? 'display' : 'linear';
 	}
 
 	function syncProxies() {
@@ -737,14 +764,19 @@ export function createSiteRenderer({
 		state.transmissionScale = Math.min(1, Math.max(0.5, 1 / state.pixelRatio));
 		renderer.transmissionResolutionScale = state.transmissionScale;
 		const scale = state.pixelRatio / maxPixelRatio;
-		const upscaling = canUpscale && scale < 0.999;
+		const upscalable = canUpscale && state.colorMode !== 'mixed';
+		const upscaling = upscalable && scale < 0.999;
 		state.upscaling = upscaling;
+		// appliqué au début de l'image suivante, comme tout changement de taille
+		const canvasRatio = upscalable ? maxPixelRatio : state.pixelRatio;
+		if (renderer.getPixelRatio() !== canvasRatio && pendingPixelRatio !== canvasRatio) pendingPixelRatio = canvasRatio;
 		renderer.info.reset();
 		renderer.info.autoReset = false;
 		insideRender = true;
 		try {
 			if (upscaling) {
-				upscaler ??= createUpscaler(renderer, settings.antialias ? 4 : 0);
+				upscaler ??= createUpscaler(renderer, upscaleSamples);
+				upscaler.setDisplayOutput(state.colorMode === 'display');
 				const width = Math.max(1, Math.round(canvas.width * scale));
 				const height = Math.max(1, Math.round(canvas.height * scale));
 				upscaler.resize(width, height);
@@ -776,7 +808,8 @@ export function createSiteRenderer({
 	// rendre dans une texture change les shaders (ni tonalité ni sRGB) : on les compile en tâche de fond,
 	// sinon la première baisse de résolution fige l'image le temps de tout recompiler
 	function warmUpscaler(scene, camera) {
-		upscaler ??= createUpscaler(renderer, settings.antialias ? 4 : 0);
+		upscaler ??= createUpscaler(renderer, upscaleSamples);
+		upscaler.setDisplayOutput(state.colorMode === 'display');
 		const previous = renderer.getRenderTarget();
 		renderer.setRenderTarget(upscaler.target);
 		const sceneReady = renderer.compileAsync(scene, camera);

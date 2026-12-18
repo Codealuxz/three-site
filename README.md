@@ -27,7 +27,7 @@ Three.js est fait pour tout faire : jeux, réalité virtuelle, éditeurs. Sur un
 | **Build allégé** | Le plugin esbuild compile Three.js depuis ses sources et remplace ce que la page n'utilise pas : shaders des matériaux absents, WebXR, gestion des ombres. Les blocs GLSL propres à `MeshPhysicalMaterial` disparaissent quand il n'est pas utilisé, et les shaders sont minifiés |
 | **Qualité dès le départ** | Au chargement, une sonde mesure le GPU (y compris le rendu logiciel que Firefox fait passer pour un GPU) et choisit un palier : haute (densité 2, MSAA, ombres), moyenne (densité 1,5, ombres) ou basse (densité 1, sans ombres) |
 | **Résolution qui suit les FPS** | Chaque seconde, les intervalles entre images sont mesurés. Si trop d'images ratent la synchro écran, la qualité descend d'un ou deux crans (jusqu'à 11 niveaux) ; elle ne remonte qu'après au moins trois secondes stables, et ne retente pas tout de suite un niveau qui a échoué |
-| **Agrandissement net** | Avec `site.render`, la scène est dessinée dans une texture plus petite puis agrandie en Catmull-Rom avec un renforcement adaptatif au contraste (inspiré du CAS d'AMD). Le canvas garde toujours sa taille : aucune image vide, aucun clignotement |
+| **Agrandissement net** | Avec `site.render`, la scène est dessinée dans une texture plus petite puis agrandie en Catmull-Rom avec un renforcement adaptatif au contraste (inspiré du CAS d'AMD). Le canvas garde toujours sa taille : aucune image vide, aucun clignotement. Un `ShaderMaterial` maison qui écrit ses couleurs sans `colorspace_fragment` est recopié tel quel, sans être délavé. En rendu logiciel, où cette passe coûte plus qu'elle ne rapporte, ou si la scène mélange les deux sortes de matériaux, c'est le canvas lui-même qui baisse de résolution |
 | **Ombres allégées** | Ce qui se voit le moins part en premier : fréquence des ombres ponctuelles (6 rendus chacune), taille des cartes d'ombre, puis résolution. Les sphères, tores et polyèdres très détaillés projettent leur ombre avec une version simplifiée |
 | **Image de repli** | Sans WebGL2, si le contexte est refusé, ou si la machine reste sous 20 FPS au niveau le plus bas, le canvas est remplacé par l'image `poster` |
 | **Sobre** | Rendu coupé quand la scène sort de l'écran ou que l'onglet est caché, compilation des shaders en parallèle avant la première image, mode « à la demande » automatique avec `prefers-reduced-motion` |
@@ -176,7 +176,7 @@ Ce qui est renvoyé :
 | | |
 |---|---|
 | `renderer` | Le `WebGLRenderer`, ou `null` quand la 3D est retirée dès le départ |
-| `state` | `tier`, `level`, `levels`, `pixelRatio`, `upscaling`, `shadowRate`, `shadowScale`, `shadowProxies`, `fallback`, `gpu`... |
+| `state` | `tier`, `level`, `levels`, `pixelRatio`, `upscaling`, `colorMode`, `shadowRate`, `shadowScale`, `shadowProxies`, `fallback`, `gpu`... |
 | `prepare(scene, camera)` | Compile les shaders en parallèle avant la première image |
 | `start(callback)` | Lance la boucle. `callback({ time, delta, size })`, en secondes |
 | `render(scene, camera)` | Dessine la scène avec les allègements |
