@@ -7,15 +7,19 @@
   "exports": {
     ".": "./runtime.js",
     "./runtime": "./runtime.js",
+    "./probe": "./probe.js",
+    "./cpu": "./cpu.js",
     "./plugin": "./plugin.js",
     "./package.json": "./package.json"
   },
   "files": [
+    "cpu.js",
     "plugin.js",
+    "probe.js",
     "runtime.js"
   ],
   "scripts": {
-    "test": "node test/governor.mjs",
+    "test": "node test/governor.mjs && node test/cpu.mjs",
     "demo": "node examples/demo/build.mjs",
     "readme": "node docs/readme/build.mjs"
   },

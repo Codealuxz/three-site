@@ -76,10 +76,10 @@ ${monoLabel('three-site', { x: 40, y: 52, fill: C.cream, delay: 0.05 })}
 ${monoLabel('Plugin esbuild + renderer', { x: 960, y: 52, fill: C.accent, anchor: 'end', delay: 0.1 })}
 ${t.svg}
 ${text('Plus léger au build, adaptatif à l’exécution,', { x: 40, y: 340, size: 18, fill: C.mutedDark, style: anim('rise', 0.8, t.end) })}
-${text('et une image fixe quand la machine ne suit pas.', { x: 40, y: 366, size: 18, fill: C.mutedDark, style: anim('rise', 0.8, t.end + 0.06) })}
+${text('et animé même sans carte graphique.', { x: 40, y: 366, size: 18, fill: C.mutedDark, style: anim('rise', 0.8, t.end + 0.06) })}
 ${pills}
 ${panel}`;
-  write('hero.svg', svg(W, h, body, { title: 'three-site : Three.js taillé pour les sites, plus léger au build, adaptatif à l’exécution, avec une image fixe quand la machine ne suit pas. Scène très gourmande sur Chromium : 17 FPS avec Three.js normal, 60 FPS avec three-site' }));
+  write('hero.svg', svg(W, h, body, { title: 'three-site : Three.js taillé pour les sites, plus léger au build, adaptatif à l’exécution, animé même sans carte graphique. Scène très gourmande sur Chromium : 17 FPS avec Three.js normal, 60 FPS avec three-site' }));
 }
 
 // ---------- Schéma : du build à l'image ----------
@@ -90,10 +90,10 @@ function flow() {
     { x: 125, name: 'Build', sub: 'shaders inutiles retirés', fill: C.accent, ic: 'cube', color: C.black },
     { x: 375, name: 'Démarrage', sub: 'sonde GPU, palier choisi', fill: C.ink3, ic: 'chip', color: C.cream },
     { x: 625, name: 'Chaque seconde', sub: 'FPS mesurés, qualité ajustée', fill: C.ink3, ic: 'gauge', color: C.cream },
-    { x: 875, name: 'Repli', sub: 'image fixe si trop lent', fill: C.cream, ic: 'image', color: C.black },
+    { x: 875, name: 'Sans GPU', sub: 'peu de pixels, animé', fill: C.cream, ic: 'image', color: C.black },
   ];
   const span = nodes[1].x - nodes[0].x - 2 * r - 28;
-  const labels = [['ESBUILD', 'APP.JS'], ['WEBGL2', 'PALIER'], ['< 20 FPS', 'POSTER']];
+  const labels = [['ESBUILD', 'APP.JS'], ['WEBGL2', 'PALIER'], ['< 20 FPS', '30 FPS MAX']];
   let lanes = '';
   for (let seg = 0; seg < 3; seg++) {
     const x1 = nodes[seg].x + r + 14;
@@ -123,7 +123,7 @@ ${lanes}${boxes}
 <path d="M40 384.5h920" stroke="${C.lineDark}" style="${anim('fade', 0.8, 1.2)}"/>
 ${text(foot, { x: W / 2, y: 414, size: 15, fill: C.mutedDark, anchor: 'middle', style: anim('fade', 0.8, 1.3) })}`;
   const css = `@keyframes right{from{transform:translateX(0);opacity:0}12%{opacity:1}88%{opacity:1}to{transform:translateX(${span}px);opacity:0}}`;
-  write('flow.svg', svg(W, h, body, { css, title: 'Du build à l’image : le plugin retire les shaders inutiles, le démarrage sonde le GPU et choisit un palier, chaque seconde les FPS ajustent la qualité, et une image fixe remplace la 3D si la machine est trop lente' }));
+  write('flow.svg', svg(W, h, body, { css, title: 'Du build à l’image : le plugin retire les shaders inutiles, le démarrage sonde le GPU et choisit un palier, chaque seconde les FPS ajustent la qualité, et la scène reste animée avec peu de pixels si la machine est trop lente' }));
 }
 
 // ---------- Tuiles de fonctionnalités ----------
@@ -195,7 +195,7 @@ const FEATURES = [
   { slug: 'adapt', title: 'Résolution qui suit les FPS', sub: 'Baisse vite, remonte lentement', theme: 'accent' },
   { slug: 'upscale', title: 'Agrandissement net', sub: 'Catmull-Rom et renforcement CAS', theme: 'dark' },
   { slug: 'shadows', title: 'Ombres allégées', sub: 'Maillages simplifiés, rendus étalés', theme: 'panel' },
-  { slug: 'fallback', title: 'Image de repli', sub: 'Sans WebGL2 ou sous 20 FPS', theme: 'accent' },
+  { slug: 'fallback', title: 'Image de repli', sub: 'Seulement sans WebGL2', theme: 'accent' },
 ];
 
 function feature(f) {

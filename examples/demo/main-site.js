@@ -1,4 +1,4 @@
-// même scène, rendue par three-site : qualité selon la machine, résolution adaptée aux FPS, image fixe si trop lent
+// même scène, rendue par three-site : qualité selon la machine, résolution adaptée aux FPS, animée même sans GPU
 import { ACESFilmicToneMapping, PCFSoftShadowMap, REVISION } from 'three';
 import { createSiteRenderer } from '../../runtime.js';
 import { buildScene } from './scenes.js';

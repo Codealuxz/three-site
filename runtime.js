@@ -2,8 +2,9 @@ import {
 	BufferGeometry, Float32BufferAttribute, HalfFloatType, InstancedMesh, Mesh, NoBlending, OrthographicCamera, Scene, ShaderMaterial,
 	Vector2, Vector3, WebGLRenderTarget, WebGLRenderer,
 } from 'three';
+import { pickTier, probeGPU } from './probe.js';
 
-const SOFTWARE_RENDERER = /swiftshader|llvmpipe|softpipe|software|basic render|microsoft basic|mesa offscreen/i;
+export { pickTier, probeGPU };
 
 const TIERS = {
 	high: { maxPixelRatio: 2, antialias: true, shadows: true },
@@ -12,6 +13,9 @@ const TIERS = {
 };
 
 const MIN_PIXEL_RATIO = 0.5;
+// Sans GPU chaque pixel coûte du processeur, au dessin puis à la composition de la page : on compte en pixels, pas en densité
+const SOFTWARE_DEFAULTS = { pixelBudget: 160000, maxFps: 30 };
+const SOFTWARE_MIN_PIXEL_RATIO = 0.2;
 // Sous 20 FPS au plus bas niveau, la 3D dessert la page : repli
 const TOO_SLOW_MS = 1000 / 20;
 // Au-delà, une image isolée est une pause (réveil de veille) ; deux en moins de 30 s, c'est une machine sans GPU
@@ -66,12 +70,6 @@ const SHADOW_LAYER = 31;
 const SHADOW_LOD_MIN_TRIANGLES = 1500;
 const SHADOW_LOD_TARGET = 500;
 const RESCAN_FRAMES = 120;
-
-// Sonde de remplissage : ≤ 4 ms sur tout GPU testé, ~60 ms sur le rendu logiciel que Firefox masque sous le nom du GPU
-const FILL_PROBE = { size: 512, draws: 2, runs: 2 };
-const SOFTWARE_FILL_MS = 20;
-const FILL_VERTEX = '#version 300 es\nvoid main(){vec2 p=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(p*2.0-1.0,0.0,1.0);}';
-const FILL_FRAGMENT = '#version 300 es\nprecision highp float;out vec4 c;void main(){vec2 u=gl_FragCoord.xy*0.01;float v=0.0;for(int i=0;i<8;i++){v+=sin(u.x+float(i))*cos(u.y-float(i));}c=vec4(v,0.0,0.0,1.0);}';
 
 // Agrandissement net d'une image calculée en basse résolution : Catmull-Rom en 5 lectures,
 // puis renforcement adaptatif au contraste (CAS d'AMD FidelityFX, licence MIT) après la tonalité
@@ -178,11 +176,11 @@ function createUpscaler(renderer, samples) {
 	};
 }
 
-export function buildLevels(maxPixelRatio, sceneAware) {
+export function buildLevels(maxPixelRatio, sceneAware, minPixelRatio = MIN_PIXEL_RATIO) {
 	const levels = [];
 	for (const step of LADDER) {
 		const level = {
-			pixelRatio: Math.max(MIN_PIXEL_RATIO, Math.round(maxPixelRatio * step.resolution * 100) / 100),
+			pixelRatio: Math.min(maxPixelRatio, Math.max(minPixelRatio, Math.round(maxPixelRatio * step.resolution * 100) / 100)),
 			shadowRate: sceneAware ? step.shadowRate : 1,
 			shadowScale: sceneAware ? step.shadowScale : 1,
 		};
@@ -198,7 +196,7 @@ export function buildLevels(maxPixelRatio, sceneAware) {
  * Baisse vite quand les images ratent la synchro, remonte lentement, et ne retente pas
  * tout de suite un niveau qui a déjà échoué : sinon la netteté pompe en permanence.
  */
-export function createQualityGovernor({ levelCount }) {
+export function createQualityGovernor({ levelCount, targetMs = TARGET_INTERVAL_MS }) {
 	let level = 0;
 	let samples = [];
 	let windowSum = 0;
@@ -239,7 +237,7 @@ export function createQualityGovernor({ levelCount }) {
 
 	return {
 		get level() { return level; },
-		get targetMs() { return Math.max(TARGET_INTERVAL_MS, capMs); },
+		get targetMs() { return Math.max(targetMs, capMs); },
 		push(intervalMs) {
 			if (intervalMs <= 0) return null;
 			clock += Math.min(intervalMs, MAX_MEASURED_DELTA_MS);
@@ -273,7 +271,7 @@ export function createQualityGovernor({ levelCount }) {
 			for (const interval of sorted) variance += (interval - mean) ** 2;
 			// erreur type de la moyenne : un gain plus petit que le bruit de mesure ne prouve rien
 			const stderr = Math.sqrt(variance) / sorted.length;
-			const target = Math.max(TARGET_INTERVAL_MS, capMs);
+			const target = Math.max(targetMs, capMs);
 			let late = 0;
 			for (const interval of sorted) if (interval > target * LATE_FACTOR) late += 1;
 			const lateShare = late / sorted.length;
@@ -345,96 +343,6 @@ export function createQualityGovernor({ levelCount }) {
 	};
 }
 
-function readRendererName(gl) {
-	const info = gl.getExtension('WEBGL_debug_renderer_info');
-	return info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-}
-
-function measureFill(gl) {
-	const program = gl.createProgram();
-	for (const [type, source] of [[gl.VERTEX_SHADER, FILL_VERTEX], [gl.FRAGMENT_SHADER, FILL_FRAGMENT]]) {
-		const shader = gl.createShader(type);
-		gl.shaderSource(shader, source);
-		gl.compileShader(shader);
-		gl.attachShader(program, shader);
-	}
-	gl.linkProgram(program);
-	if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
-	gl.useProgram(program);
-	const pixel = new Uint8Array(4);
-	// premier dessin à 1 pixel : la compilation ne doit pas compter dans la mesure
-	gl.viewport(0, 0, 1, 1);
-	gl.drawArrays(gl.TRIANGLES, 0, 3);
-	gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-	gl.viewport(0, 0, FILL_PROBE.size, FILL_PROBE.size);
-	let fastest = Infinity;
-	for (let run = 0; run < FILL_PROBE.runs; run++) {
-		const started = performance.now();
-		for (let draw = 0; draw < FILL_PROBE.draws; draw++) gl.drawArrays(gl.TRIANGLES, 0, 3);
-		gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-		fastest = Math.min(fastest, performance.now() - started);
-	}
-	return fastest;
-}
-
-function probeContext(attributes, withFill = false) {
-	const canvas = document.createElement('canvas');
-	canvas.width = canvas.height = FILL_PROBE.size;
-	const gl = canvas.getContext('webgl2', { ...attributes, antialias: false, depth: false });
-	if (!gl) return null;
-	const name = readRendererName(gl) ?? '';
-	const fillMs = withFill && !SOFTWARE_RENDERER.test(name) ? measureFill(gl) : null;
-	gl.getExtension('WEBGL_lose_context')?.loseContext();
-	return { name, fillMs };
-}
-
-let cachedProbe = null;
-const PROBE_STORAGE_KEY = 'three-site:gpu';
-
-// Mis en cache, aussi pour la session : ni les autres renderers de la page ni la page suivante ne refont
-// la détection (2 contextes jetables, une compilation et 3 lectures bloquantes)
-export function probeGPU() {
-	if (cachedProbe) return cachedProbe;
-	try {
-		cachedProbe = JSON.parse(sessionStorage.getItem(PROBE_STORAGE_KEY));
-	} catch {
-		cachedProbe = null;
-	}
-	if (cachedProbe?.webgl2 === undefined) {
-		cachedProbe = runProbe();
-		try {
-			if (cachedProbe.webgl2) sessionStorage.setItem(PROBE_STORAGE_KEY, JSON.stringify(cachedProbe));
-		} catch {
-			// stockage refusé (navigation privée stricte) : le cache mémoire suffit
-		}
-	}
-	return cachedProbe;
-}
-
-function runProbe() {
-	if (typeof document === 'undefined') return { webgl2: false, software: false, renderer: null };
-
-	const fast = probeContext({ failIfMajorPerformanceCaveat: true }, true);
-	if (fast !== null) {
-		const slowFill = fast.fillMs !== null && fast.fillMs > SOFTWARE_FILL_MS;
-		return { webgl2: true, software: slowFill || SOFTWARE_RENDERER.test(fast.name), renderer: fast.name, fillMs: fast.fillMs };
-	}
-
-	const slow = probeContext({});
-	if (slow === null) return { webgl2: false, software: false, renderer: null };
-	return { webgl2: true, software: true, renderer: slow.name };
-}
-
-export function pickTier(gpu) {
-	if (!gpu.webgl2) return 'none';
-	if (gpu.software) return 'low';
-	const cores = navigator.hardwareConcurrency ?? 8;
-	const memory = navigator.deviceMemory ?? 8;
-	const coarsePointer = matchMedia('(pointer: coarse)').matches;
-	if (cores <= 4 || memory <= 4 || coarsePointer) return 'medium';
-	return 'high';
-}
-
 const polyhedron = (baseFaces) => (parameters) => {
 	const detail = Math.max(0, Math.floor(Math.sqrt(SHADOW_LOD_TARGET / baseFaces)) - 1);
 	return detail < parameters.detail ? [parameters.radius, detail] : null;
@@ -497,7 +405,7 @@ function showFallback(container, poster, reason, onFallback) {
 
 /**
  * Renderer pensé pour un site : qualité choisie selon la machine puis ajustée aux FPS,
- * rendu coupé hors écran, image de repli sans WebGL2 ou si c'est trop lent.
+ * rendu coupé hors écran, image de repli sans WebGL2. Sans GPU, la scène reste animée : peu de pixels, cadence plafonnée.
  * site.render(scene, camera) ajoute les allègements qui demandent de connaître la scène (ombres, transmission).
  */
 export function createSiteRenderer({
@@ -509,7 +417,8 @@ export function createSiteRenderer({
 	shadows = false,
 	shadowLOD = true,
 	adaptive = true,
-	fallbackWhenTooSlow = true,
+	fallbackWhenTooSlow = false,
+	software = {},
 	rendererOptions = {},
 	onStateChange = null,
 	onFallback = null,
@@ -518,9 +427,9 @@ export function createSiteRenderer({
 
 	const gpu = probeGPU();
 	const tier = forceTier ?? pickTier(gpu);
-	const state = { tier, gpu, pixelRatio: 1, maxPixelRatio: 1, frames: 0, fallback: null, mode, level: 0, levels: 1, shadowRate: 1, shadowScale: 1, shadowProxies: 0, transmissionScale: 1, upscaling: false, colorMode: 'linear' };
+	const state = { tier, gpu, pixelRatio: 1, maxPixelRatio: 1, frames: 0, fallback: null, mode, level: 0, levels: 1, shadowRate: 1, shadowScale: 1, shadowProxies: 0, software: false, transmissionScale: 1, upscaling: false, colorMode: 'linear' };
 	const noop = { renderer: null, state, start() {}, render() {}, async prepare() {}, setLevel() {}, invalidate() {}, dispose() {} };
-	const minIntervalMs = maxFps > 0 ? 1000 / maxFps : 0;
+	let minIntervalMs = maxFps > 0 ? 1000 / maxFps : 0;
 
 	if (tier === 'none') {
 		state.fallback = 'WebGL2 indisponible';
@@ -546,9 +455,23 @@ export function createSiteRenderer({
 		return noop;
 	}
 
-	if (shadows && settings.shadows) renderer.shadowMap.enabled = true;
+	const softwareSettings = software ? { ...SOFTWARE_DEFAULTS, ...software } : null;
+	const softwareIntervalMs = softwareSettings?.maxFps > 0 ? 1000 / softwareSettings.maxFps : 0;
+	if (gpu.software && softwareSettings) {
+		state.software = true;
+		minIntervalMs = Math.max(minIntervalMs, softwareIntervalMs);
+	}
+	if (shadows && settings.shadows && !state.software) renderer.shadowMap.enabled = true;
 
-	const maxPixelRatio = Math.min(window.devicePixelRatio || 1, settings.maxPixelRatio);
+	// sans GPU : autant de pixels que le budget le permet, donc net sur un petit logo et très réduit en plein écran
+	function pixelRatioCap() {
+		const density = window.devicePixelRatio || 1;
+		if (!state.software) return Math.min(density, settings.maxPixelRatio);
+		const area = Math.max(1, container.clientWidth * container.clientHeight);
+		return Math.max(SOFTWARE_MIN_PIXEL_RATIO, Math.min(density, 2, Math.sqrt(softwareSettings.pixelBudget / area)));
+	}
+
+	let maxPixelRatio = pixelRatioCap();
 	state.pixelRatio = maxPixelRatio;
 	state.maxPixelRatio = maxPixelRatio;
 	// dimensionné tout de suite à la taille du conteneur : pas de passage par le 300×150 par défaut
@@ -577,12 +500,13 @@ export function createSiteRenderer({
 	// avec site.render, la résolution baisse dans une texture agrandie ensuite : le canvas ne change jamais de taille.
 	// Sauf en rendu logiciel : chaque lecture de texture y coûte du CPU, la passe plein écran mange plus qu'elle ne rend
 	// (mesuré : 6 à 20 FPS avec, 25 à 41 sans), on réduit alors le canvas lui-même
-	const canUpscale = !gpu.software && (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'));
+	let canUpscale = !gpu.software && (renderer.extensions.has('EXT_color_buffer_float') || renderer.extensions.has('EXT_color_buffer_half_float'));
 	// le MSAA de la texture suit celui du canvas, même imposé par rendererOptions (alphaToCoverage en dépend)
 	const upscaleSamples = renderer.getContext().getContextAttributes()?.antialias ? 4 : 0;
 
 	// Redimensionner le canvas efface son contenu : on ne le fait qu'au début d'une image, juste avant de la dessiner
 	function applyPendingSize() {
+		if (sizeDirty && state.software) followSoftwareBudget();
 		const ratio = pendingPixelRatio ?? renderer.getPixelRatio();
 		const ratioChanged = ratio !== renderer.getPixelRatio();
 		if (!sizeDirty && !ratioChanged) {
@@ -649,18 +573,44 @@ export function createSiteRenderer({
 	function ensureLevels() {
 		if (levels) return;
 		// sans ombres, les marches qui ne touchent qu'aux ombres ne changeraient rien : seule la résolution compte
-		levels = buildLevels(maxPixelRatio, sceneAware && renderer.shadowMap.enabled);
+		levels = buildLevels(maxPixelRatio, sceneAware && renderer.shadowMap.enabled, state.software ? SOFTWARE_MIN_PIXEL_RATIO : MIN_PIXEL_RATIO);
 		state.levels = levels.length;
+	}
+
+	// la densité dépend de la taille du conteneur : recalculée quand il change, au même niveau de qualité
+	function followSoftwareBudget() {
+		const cap = pixelRatioCap();
+		if (Math.abs(cap - maxPixelRatio) < 0.005) return;
+		maxPixelRatio = cap;
+		state.maxPixelRatio = cap;
+		levels = null;
+		ensureLevels();
+		applyLevel(Math.min(state.level, levels.length - 1));
+		pendingPixelRatio = state.pixelRatio;
+	}
+
+	// machine trop lente sans s'être déclarée sans GPU : même régime, plutôt que de retirer l'animation
+	function enterSoftwareMode() {
+		state.software = true;
+		minIntervalMs = Math.max(minIntervalMs, softwareIntervalMs);
+		canUpscale = false;
+		renderer.shadowMap.enabled = false;
+		governor = null;
+		state.level = 0;
+		sizeDirty = true;
 	}
 
 	function adaptQuality(frameMs) {
 		if (!adaptive) return;
 		ensureLevels();
-		governor ??= createQualityGovernor({ levelCount: levels.length });
+		governor ??= createQualityGovernor({ levelCount: levels.length, targetMs: state.software ? Math.max(TARGET_INTERVAL_MS, minIntervalMs) : TARGET_INTERVAL_MS });
 		const decision = governor.push(frameMs);
 		if (!decision) return;
 		if (decision.action === 'fallback') {
-			if (!fallbackWhenTooSlow) return;
+			if (!fallbackWhenTooSlow) {
+				if (!state.software && softwareSettings) enterSoftwareMode();
+				return;
+			}
 			state.fallback = 'Rendu trop lent sur cette machine';
 			teardown();
 			showFallback(container, poster, state.fallback, onFallback);
