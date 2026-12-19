@@ -3,10 +3,12 @@
   "version": "1.0.0",
   "description": "Three.js taillé pour les sites : build allégé par un plugin esbuild, et un renderer qui s'adapte à la machine (qualité, résolution, ombres, image de repli).",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./runtime.js",
     "./runtime": "./runtime.js",
-    "./plugin": "./plugin.js"
+    "./plugin": "./plugin.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "plugin.js",

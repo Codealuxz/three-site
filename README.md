@@ -148,7 +148,8 @@ Trois règles :
 | Option | Par défaut | Rôle |
 |---|---|---|
 | `materials` | tous | Matériaux gardés : `basic`, `lambert`, `phong`, `standard`, `physical`, `toon`, `matcap`, `normal`, `points`, `dashed`, `sprite`, `shadow`, `depth`, `distance`. Le shader d'un matériau absent est remplacé par un `#error` qui dit quoi ajouter |
-| `shadows` | `true` | `false` retire la gestion des ombres du build |
+| `physicalFeatures` | toutes | Effets de `physical` gardés : `clearcoat`, `iridescence`, `sheen`, `transmission`, `anisotropy`, `dispersion`, `specular`, `diffuseRoughness`, `retroreflection`. Un logo vernis ne garde que `['clearcoat']` |
+| `shadows` | `true` | `false` retire la gestion des ombres du build, shaders compris |
 | `xr` | `false` | `true` garde WebXR |
 | `keepChunks` | `[]` | Morceaux de GLSL à garder quoi qu'il arrive, pour un `ShaderMaterial` maison qui fait `#include <...>` |
 | `minifyShaders` | `true` | Retire commentaires, lignes vides et indentation du GLSL |
@@ -163,6 +164,7 @@ Trois règles :
 | `poster` | `null` | Image affichée à la place de la 3D quand elle est retirée |
 | `forceTier` | auto | `high`, `medium`, `low` ou `none` |
 | `mode` | `continuous` | `demand` : une image seulement quand la page appelle `site.invalidate()`. Forcé avec `prefers-reduced-motion` |
+| `maxFps` | `60` | Plafond d'images par seconde : un écran 120 ou 144 Hz ne fait pas chauffer la carte pour rien. `0` pour suivre l'écran |
 | `shadows` | `false` | Active `renderer.shadowMap` sur les paliers qui gardent les ombres |
 | `shadowLOD` | `true` | Ombres projetées par des maillages simplifiés |
 | `adaptive` | `true` | Régulation de la qualité selon les FPS |
@@ -186,6 +188,8 @@ Ce qui est renvoyé :
 
 Quand la 3D est retirée, le conteneur reçoit l'attribut `data-three-site-fallback` avec la raison : de quoi adapter le reste de la page en CSS.
 
+Le test de la carte graphique est gardé en `sessionStorage` : les pages suivantes du site ne recréent pas de contexte WebGL pour le refaire.
+
 Exports utiles en plus : `probeGPU()`, `pickTier(gpu)`, `buildLevels(maxPixelRatio, sceneAware)` et `createQualityGovernor({ levelCount })`.
 
 ## Limites
@@ -195,7 +199,7 @@ Exports utiles en plus : `probeGPU()`, `pickTier(gpu)`, `buildLevels(maxPixelRat
 - **WebGL2 seulement**, pas de `WebGPURenderer`.
 - **Une scène légère ne gagne pas de FPS** : elle tient déjà 60 FPS, three-site n'y touche pas. Restent le build plus léger et l'image de repli.
 - **Sans GPU, le repli prend du temps sur Firefox** : son rendu logiciel se fait passer pour un vrai GPU, three-site doit d'abord constater que même le niveau le plus bas ne suit pas (18 s et 67 s sur les deux scènes de la démo).
-- **La cible est 60 FPS**, même sur un écran 120 Hz : un site n'a pas besoin de sacrifier de la netteté pour 120.
+- **La cible est 60 FPS**, même sur un écran 120 Hz : la boucle est plafonnée à `maxFps` et un site n'a pas besoin de sacrifier de la netteté pour 120.
 
 ## Tester
 

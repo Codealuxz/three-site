@@ -48,6 +48,20 @@ const PHYSICAL_ONLY_MACROS = new Set([
 	'USE_SPECULAR_COLORMAP', 'USE_SPECULAR_INTENSITYMAP',
 	'USE_TRANSMISSION', 'USE_TRANSMISSIONMAP', 'USE_THICKNESSMAP',
 ]);
+// Options de MeshPhysicalMaterial : celles que la page n'utilise pas sortent du shader (option physicalFeatures)
+const PHYSICAL_FEATURES = {
+	clearcoat: ['USE_CLEARCOAT', 'USE_CLEARCOATMAP', 'USE_CLEARCOAT_ROUGHNESSMAP', 'USE_CLEARCOAT_NORMALMAP'],
+	iridescence: ['USE_IRIDESCENCE', 'USE_IRIDESCENCEMAP', 'USE_IRIDESCENCE_THICKNESSMAP'],
+	sheen: ['USE_SHEEN', 'USE_SHEEN_COLORMAP', 'USE_SHEEN_ROUGHNESSMAP'],
+	transmission: ['USE_TRANSMISSION', 'USE_TRANSMISSIONMAP', 'USE_THICKNESSMAP'],
+	anisotropy: ['USE_ANISOTROPY', 'USE_ANISOTROPYMAP'],
+	dispersion: ['USE_DISPERSION'],
+	specular: ['USE_SPECULAR_COLORMAP', 'USE_SPECULAR_INTENSITYMAP'],
+	diffuseRoughness: ['USE_DIFFUSE_ROUGHNESS', 'USE_DIFFUSE_ROUGHNESSMAP'],
+	retroreflection: ['USE_RETROREFLECTION'],
+};
+// Définies par WebGLProgram seulement quand les ombres sont actives, jamais avec le stub
+const SHADOW_MACROS = ['USE_SHADOWMAP', 'SHADOWMAP_TYPE_BASIC', 'SHADOWMAP_TYPE_PCF', 'SHADOWMAP_TYPE_PCF_SOFT', 'SHADOWMAP_TYPE_VSM'];
 // Appelés directement par WebGLProgram, hors #include
 const ALWAYS_CHUNKS = ['tonemapping_pars_fragment', 'colorspace_pars_fragment'];
 
@@ -203,8 +217,9 @@ function collectIncludes(source, chunkDir, seen) {
 		const file = join(chunkDir, name + '.glsl.js');
 		try {
 			collectIncludes(readFileSync(file, 'utf8'), chunkDir, seen);
-		} catch {
+		} catch (error) {
 			// chunk inexistant en fichier (ex. généré) : WebGLProgram lèvera l'erreur lui-même
+			if (error.code !== 'ENOENT') throw error;
 		}
 	}
 	return seen;
@@ -253,14 +268,27 @@ export function threeSite(options = {}) {
 		shadows: options.shadows ?? true,
 		keepChunks: options.keepChunks ?? [],
 		minifyShaders: options.minifyShaders ?? true,
+		physicalFeatures: options.physicalFeatures ?? Object.keys(PHYSICAL_FEATURES),
 	};
-	const materials = options.materials ?? Object.keys(MATERIAL_TO_SHADERLIB);
-	const deadMacros = materials.includes('physical') ? new Set() : PHYSICAL_ONLY_MACROS;
+	const unknownFeatures = config.physicalFeatures.filter((f) => !(f in PHYSICAL_FEATURES));
+	if (unknownFeatures.length) {
+		throw new Error(`three-site: option(s) physical inconnue(s) ${unknownFeatures.join(', ')}. Valeurs possibles : ${Object.keys(PHYSICAL_FEATURES).join(', ')}`);
+	}
+	const deadMacros = new Set(config.materials.includes('physical') ? [] : PHYSICAL_ONLY_MACROS);
+	for (const [feature, macros] of Object.entries(PHYSICAL_FEATURES)) {
+		if (!config.physicalFeatures.includes(feature)) for (const macro of macros) deadMacros.add(macro);
+	}
+	if (!config.shadows) for (const macro of SHADOW_MACROS) deadMacros.add(macro);
 	const { removedChunks, removedShaderLib } = resolveKeptSets(config);
 
 	const chunkPrefix = join(SHADERS, 'ShaderChunk') + sep;
 	const libPrefix = join(SHADERS, 'ShaderLib') + sep;
 	const xrFile = join(SRC, 'renderers', 'webxr', 'WebXRManager.js');
+	const inlineGlslFiles = new Set([
+		join(SRC, 'extras', 'PMREMGenerator.js'),
+		join(SRC, 'renderers', 'WebGLCubeRenderTarget.js'),
+		join(SRC, 'renderers', 'webgl', 'WebGLOutput.js'),
+	]);
 	const shadowFile = join(SRC, 'renderers', 'webgl', 'WebGLShadowMap.js');
 
 	const plugin = {
@@ -280,8 +308,13 @@ export function threeSite(options = {}) {
 				if (file.startsWith(libPrefix) && removedShaderLib.has(file.slice(libPrefix.length).replace('.glsl.js', ''))) {
 					return { contents: removedShaderLibModule(file.slice(libPrefix.length).replace('.glsl.js', '')), loader: 'js' };
 				}
-				if (!file.endsWith('.glsl.js') || (!config.minifyShaders && !deadMacros.size)) return undefined;
-				return { contents: transformGLSL(readFileSync(file, 'utf8'), { minify: config.minifyShaders, deadMacros }), loader: 'js' };
+				if (!config.minifyShaders && !deadMacros.size) return undefined;
+				if (file.endsWith('.glsl.js')) {
+					return { contents: transformGLSL(readFileSync(file, 'utf8'), { minify: config.minifyShaders, deadMacros }), loader: 'js' };
+				}
+				// GLSL écrit en ligne dans le JS (PMREM, sortie, cubemaps)
+				if (!config.minifyShaders || !inlineGlslFiles.has(file)) return undefined;
+				return { contents: transformGLSL(readFileSync(file, 'utf8'), { minify: true, deadMacros }), loader: 'js', resolveDir: dirname(file) };
 			});
 		},
 	};

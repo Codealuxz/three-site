@@ -37,6 +37,7 @@ const MAX_COOLDOWN_MS = 120000;
 // on remonte au dernier niveau utile et on n'en descend plus pendant une minute, plutôt que flouter pour rien
 const MIN_GAIN = 0.05;
 const FLOOR_MS = 60000;
+const MAX_FLOOR_MS = 600000;
 // cas particulier : cadence bloquée pile à 30 FPS, très régulière, c'est le navigateur en économie d'énergie
 const POWER_SAVER_INTERVAL_MS = 1000 / 30;
 const POWER_SAVER_TOLERANCE_MS = 2.5;
@@ -144,7 +145,8 @@ function createUpscaler(renderer, samples) {
 	scene.add(quad);
 	const camera = new OrthographicCamera();
 	// HDR avant tonalité : un tampon 8 bits écrêterait les hautes lumières avant ACES
-	const target = new WebGLRenderTarget(1, 1, { type: HalfFloatType, samples, depthBuffer: true });
+	// la passe d'agrandissement ne lit que la couleur : pas de résolution de la profondeur à chaque image
+	const target = new WebGLRenderTarget(1, 1, { type: HalfFloatType, samples, depthBuffer: true, resolveDepthBuffer: false, resolveStencilBuffer: false });
 	target.texture.generateMipmaps = false;
 	return {
 		target,
@@ -210,6 +212,7 @@ export function createQualityGovernor({ levelCount }) {
 	let check = null;
 	let floor = Infinity;
 	let floorUntil = 0;
+	let floorLength = 0;
 	// l'image fixe est définitive : il faut plusieurs fenêtres lentes d'affilée, pas un à-coup passager
 	// une machine qui a déjà tenu 20 FPS ne tombe en image fixe qu'après une longue période lente (onglet chargé, autre app)
 	let slowWindows = 0;
@@ -266,6 +269,10 @@ export function createQualityGovernor({ levelCount }) {
 			const spread = sorted[Math.floor(sorted.length * 0.9)] - sorted[Math.floor(sorted.length * 0.1)];
 			const looksCapped = Math.abs(mean - POWER_SAVER_INTERVAL_MS) < POWER_SAVER_TOLERANCE_MS && spread < POWER_SAVER_SPREAD_MS;
 			const median = sorted[Math.floor(sorted.length / 2)];
+			let variance = 0;
+			for (const interval of sorted) variance += (interval - mean) ** 2;
+			// erreur type de la moyenne : un gain plus petit que le bruit de mesure ne prouve rien
+			const stderr = Math.sqrt(variance) / sorted.length;
 			const target = Math.max(TARGET_INTERVAL_MS, capMs);
 			let late = 0;
 			for (const interval of sorted) if (interval > target * LATE_FACTOR) late += 1;
@@ -291,8 +298,8 @@ export function createQualityGovernor({ levelCount }) {
 				if (check) {
 					// avec la synchro écran, 20 ms et 30 ms donnent toutes deux 33 ms : une baisse sans gain ne prouve rien
 					// tant qu'on n'a pas tout essayé, on ne conclut qu'arrivé au plus bas
-					if (mean < check.meanBefore * (1 - MIN_GAIN)) {
-						check = { meanBefore: mean, startLevel: level };
+					if (mean < check.meanBefore - Math.max(check.meanBefore * MIN_GAIN, 2 * Math.hypot(stderr, check.stderr))) {
+						check = { meanBefore: mean, stderr, startLevel: level };
 					} else if (level >= lowest) {
 						const back = check.startLevel;
 						check = null;
@@ -301,8 +308,10 @@ export function createQualityGovernor({ levelCount }) {
 							return move(back);
 						}
 						if (median > TOO_SLOW_MS && giveUp(3)) return { action: 'fallback' };
+						// chaque nouvelle descente sans gain double la durée du plancher : sinon on refloute pour rien chaque minute
+						floorLength = Math.min(MAX_FLOOR_MS, floorLength ? floorLength * 2 : FLOOR_MS);
 						floor = back;
-						floorUntil = clock + FLOOR_MS;
+						floorUntil = clock + floorLength;
 						return move(back);
 					}
 				}
@@ -316,7 +325,7 @@ export function createQualityGovernor({ levelCount }) {
 				if (level >= lowest) return median > TOO_SLOW_MS ? giveUp(3) : null;
 				// le niveau qu'on quitte a échoué, même s'il a tenu un moment : on n'y revient qu'après une pause qui double à chaque échec
 				cooldown(level);
-				check ??= { meanBefore: mean, startLevel: level };
+				check ??= { meanBefore: mean, stderr, startLevel: level };
 				const steps = mean > target * 2 ? 2 : 1;
 				return move(Math.min(lowest, level + steps));
 			}
@@ -380,11 +389,25 @@ function probeContext(attributes, withFill = false) {
 }
 
 let cachedProbe = null;
+const PROBE_STORAGE_KEY = 'three-site:gpu';
 
-// Mis en cache : plusieurs renderers sur une page ne refont pas la détection (2 contextes jetables chacun)
+// Mis en cache, aussi pour la session : ni les autres renderers de la page ni la page suivante ne refont
+// la détection (2 contextes jetables, une compilation et 3 lectures bloquantes)
 export function probeGPU() {
 	if (cachedProbe) return cachedProbe;
-	cachedProbe = runProbe();
+	try {
+		cachedProbe = JSON.parse(sessionStorage.getItem(PROBE_STORAGE_KEY));
+	} catch {
+		cachedProbe = null;
+	}
+	if (cachedProbe?.webgl2 === undefined) {
+		cachedProbe = runProbe();
+		try {
+			if (cachedProbe.webgl2) sessionStorage.setItem(PROBE_STORAGE_KEY, JSON.stringify(cachedProbe));
+		} catch {
+			// stockage refusé (navigation privée stricte) : le cache mémoire suffit
+		}
+	}
 	return cachedProbe;
 }
 
@@ -433,6 +456,7 @@ const lowPolyCache = new WeakMap();
 // ShaderMaterial sans conversion de sortie : il écrit lui-même les couleurs d'écran, dans une texture comme à l'écran
 const writesDisplayColors = (material) => material.isShaderMaterial && !material.fragmentShader.includes('colorspace_fragment');
 const boxSize = new Vector3();
+const drawingBuffer = new Vector2();
 
 function lowPolyGeometry(geometry) {
 	if (lowPolyCache.has(geometry)) return lowPolyCache.get(geometry);
@@ -481,6 +505,7 @@ export function createSiteRenderer({
 	poster = null,
 	forceTier = null,
 	mode = 'continuous',
+	maxFps = 60,
 	shadows = false,
 	shadowLOD = true,
 	adaptive = true,
@@ -495,6 +520,7 @@ export function createSiteRenderer({
 	const tier = forceTier ?? pickTier(gpu);
 	const state = { tier, gpu, pixelRatio: 1, maxPixelRatio: 1, frames: 0, fallback: null, mode, level: 0, levels: 1, shadowRate: 1, shadowScale: 1, shadowProxies: 0, transmissionScale: 1, upscaling: false, colorMode: 'linear' };
 	const noop = { renderer: null, state, start() {}, render() {}, async prepare() {}, setLevel() {}, invalidate() {}, dispose() {} };
+	const minIntervalMs = maxFps > 0 ? 1000 / maxFps : 0;
 
 	if (tier === 'none') {
 		state.fallback = 'WebGL2 indisponible';
@@ -525,13 +551,18 @@ export function createSiteRenderer({
 	const maxPixelRatio = Math.min(window.devicePixelRatio || 1, settings.maxPixelRatio);
 	state.pixelRatio = maxPixelRatio;
 	state.maxPixelRatio = maxPixelRatio;
-	renderer.setPixelRatio(maxPixelRatio);
+	// dimensionné tout de suite à la taille du conteneur : pas de passage par le 300×150 par défaut
+	renderer.setDrawingBufferSize(container.clientWidth || 1, container.clientHeight || 1, maxPixelRatio);
 
 	const canvas = renderer.domElement;
 	canvas.style.cssText = 'display:block;width:100%;height:100%';
 	container.appendChild(canvas);
 
 	let frameCallback = null;
+	let disposed = false;
+	let renderedThisFrame = false;
+	let lastRafTime = 0;
+	let vsyncMs = 0;
 	let visible = true;
 	let looping = false;
 	let frameScheduled = false;
@@ -552,30 +583,37 @@ export function createSiteRenderer({
 
 	// Redimensionner le canvas efface son contenu : on ne le fait qu'au début d'une image, juste avant de la dessiner
 	function applyPendingSize() {
-		if (pendingPixelRatio !== null) {
-			renderer.setPixelRatio(pendingPixelRatio);
+		const ratio = pendingPixelRatio ?? renderer.getPixelRatio();
+		const ratioChanged = ratio !== renderer.getPixelRatio();
+		if (!sizeDirty && !ratioChanged) {
 			pendingPixelRatio = null;
-			sizeDirty = true;
+			return null;
 		}
-		if (!sizeDirty) return null;
 		const width = container.clientWidth;
 		const height = container.clientHeight;
 		if (width === 0 || height === 0) return null;
+		pendingPixelRatio = null;
 		sizeDirty = false;
-		renderer.setSize(width, height, false);
-		if (lastSize && lastSize.width === width && lastSize.height === height) return null;
+		const sizeChanged = !lastSize || lastSize.width !== width || lastSize.height !== height;
+		// une seule réallocation du canvas, et aucune si rien n'a bougé
+		const buffer = renderer.getDrawingBufferSize(drawingBuffer);
+		if (ratioChanged || buffer.x !== Math.floor(width * ratio) || buffer.y !== Math.floor(height * ratio)) {
+			renderer.setDrawingBufferSize(width, height, ratio);
+		}
+		if (!sizeChanged) return null;
 		lastSize = { width, height };
 		return lastSize;
 	}
 
 	function renderFrame(time, delta) {
 		const size = applyPendingSize();
+		renderedThisFrame = false;
 		frameCallback({ time: time / 1000, delta: delta / 1000, size });
 		state.frames += 1;
 	}
 
 	function requestFrame() {
-		if (!frameCallback || state.fallback || !visible) return;
+		if (disposed || !frameCallback || state.fallback || !visible) return;
 		if (state.mode === 'continuous') {
 			if (looping) return;
 			looping = true;
@@ -610,7 +648,8 @@ export function createSiteRenderer({
 
 	function ensureLevels() {
 		if (levels) return;
-		levels = buildLevels(maxPixelRatio, sceneAware);
+		// sans ombres, les marches qui ne touchent qu'aux ombres ne changeraient rien : seule la résolution compte
+		levels = buildLevels(maxPixelRatio, sceneAware && renderer.shadowMap.enabled);
 		state.levels = levels.length;
 	}
 
@@ -622,9 +661,8 @@ export function createSiteRenderer({
 		if (!decision) return;
 		if (decision.action === 'fallback') {
 			if (!fallbackWhenTooSlow) return;
-			stopLoop();
-			renderer.dispose();
 			state.fallback = 'Rendu trop lent sur cette machine';
+			teardown();
 			showFallback(container, poster, state.fallback, onFallback);
 			onStateChange?.(state);
 			return;
@@ -635,14 +673,22 @@ export function createSiteRenderer({
 	// au retour sur l'onglet, le premier écart mesure l'absence et non le rendu
 	function onVisibilityChange() {
 		lastTime = 0;
+		lastRafTime = 0;
 	}
 	document.addEventListener('visibilitychange', onVisibilityChange);
 
 	function tick(time) {
+		const rafInterval = lastRafTime ? time - lastRafTime : 0;
+		lastRafTime = time;
+		if (rafInterval > 0 && rafInterval < 100) vsyncMs = vsyncMs ? vsyncMs * 0.9 + rafInterval * 0.1 : rafInterval;
 		const isFirstFrame = lastTime === 0;
+		// écran 120 Hz et plus : une image sur deux (ou plus) suffit à tenir les 60 visés, pour moitié moins de GPU
+		if (!isFirstFrame && minIntervalMs && time - lastTime < minIntervalMs - vsyncMs * 0.6) return;
 		const delta = isFirstFrame ? 1000 / 60 : time - lastTime;
 		lastTime = time;
 		renderFrame(time, delta);
+		// image sautée par la page (vue masquée, pause) : elle ne mesure rien, le gouverneur l'ignore
+		if (sceneAware && !renderedThisFrame) return;
 		if (!isFirstFrame && !document.hidden) adaptQuality(delta);
 	}
 
@@ -750,13 +796,17 @@ export function createSiteRenderer({
 		}
 	}
 
+	function becomeSceneAware() {
+		if (scannedScene) return;
+		sceneAware = true;
+		// une page qui pilote elle-même ses ombres (mises à jour manuelles) les garde
+		shadowScheduling = renderer.shadowMap.autoUpdate;
+	}
+
 	function render(scene, camera) {
-		if (state.fallback) return;
-		if (!scannedScene) {
-			sceneAware = true;
-			// une page qui pilote elle-même ses ombres (mises à jour manuelles) les garde
-			shadowScheduling = renderer.shadowMap.autoUpdate;
-		}
+		if (disposed || state.fallback) return;
+		renderedThisFrame = true;
+		becomeSceneAware();
 		if (scene !== scannedScene || state.frames - lastScanFrame >= RESCAN_FRAMES) scan(scene);
 		syncProxies();
 		scheduleShadows(camera);
@@ -794,15 +844,12 @@ export function createSiteRenderer({
 	}
 
 	async function prepare(scene, camera) {
-		if (state.fallback) return;
-		if (!scannedScene) {
-			sceneAware = true;
-			shadowScheduling = renderer.shadowMap.autoUpdate;
-		}
+		if (disposed || state.fallback) return;
+		becomeSceneAware();
 		scan(scene);
 		// compilation parallèle avant la première image : pas d'à-coup au démarrage
 		await renderer.compileAsync(scene, camera);
-		if (canUpscale && adaptive) warmUpscaler(scene, camera);
+		if (!disposed && !state.fallback && canUpscale && adaptive) warmUpscaler(scene, camera);
 	}
 
 	// rendre dans une texture change les shaders (ni tonalité ni sRGB) : on les compile en tâche de fond,
@@ -825,8 +872,9 @@ export function createSiteRenderer({
 	});
 	resizeObserver.observe(container);
 
-	const intersectionObserver = new IntersectionObserver(([entry]) => {
-		visible = entry.isIntersecting;
+	// plusieurs entrées possibles après un défilement rapide : seule la dernière dit l'état actuel
+	const intersectionObserver = new IntersectionObserver((entries) => {
+		visible = entries[entries.length - 1].isIntersecting;
 		if (visible) requestFrame();
 		else stopLoop();
 	});
@@ -842,40 +890,50 @@ export function createSiteRenderer({
 	canvas.addEventListener('webglcontextlost', onContextLost);
 	canvas.addEventListener('webglcontextrestored', onContextRestored);
 
+	// libère tout, contexte WebGL compris : un navigateur n'en garde qu'une quinzaine à la fois
+	function teardown() {
+		if (disposed) return;
+		disposed = true;
+		stopLoop();
+		frameCallback = null;
+		resizeObserver.disconnect();
+		intersectionObserver.disconnect();
+		document.removeEventListener('visibilitychange', onVisibilityChange);
+		canvas.removeEventListener('webglcontextlost', onContextLost);
+		canvas.removeEventListener('webglcontextrestored', onContextRestored);
+		for (const [mesh, proxy] of proxies) {
+			const wanted = proxy.castShadow;
+			delete mesh.castShadow;
+			mesh.castShadow = wanted;
+			mesh.remove(proxy);
+		}
+		proxies.clear();
+		upscaler?.dispose();
+		renderer.dispose();
+		renderer.forceContextLoss();
+	}
+
 	return {
 		renderer,
 		state,
 		prepare,
 		render,
 		start(callback) {
+			if (disposed) return;
 			frameCallback = callback;
 			sizeDirty = true;
 			requestFrame();
 		},
 		// niveau 0 = qualité maximale ; utile avec adaptive: false pour un réglage manuel
 		setLevel(index) {
+			if (disposed) return;
 			ensureLevels();
 			applyLevel(Math.min(levels.length - 1, Math.max(0, index)));
 			requestFrame();
 		},
 		invalidate: requestFrame,
 		dispose() {
-			stopLoop();
-			frameCallback = null;
-			resizeObserver.disconnect();
-			intersectionObserver.disconnect();
-			document.removeEventListener('visibilitychange', onVisibilityChange);
-			canvas.removeEventListener('webglcontextlost', onContextLost);
-			canvas.removeEventListener('webglcontextrestored', onContextRestored);
-			for (const [mesh, proxy] of proxies) {
-				const wanted = proxy.castShadow;
-				delete mesh.castShadow;
-				mesh.castShadow = wanted;
-				mesh.remove(proxy);
-			}
-			proxies.clear();
-			upscaler?.dispose();
-			renderer.dispose();
+			teardown();
 			canvas.remove();
 		},
 	};
