@@ -362,7 +362,8 @@ const SHADOW_LOD_BUILDERS = {
 const lowPolyCache = new WeakMap();
 
 // ShaderMaterial sans conversion de sortie : il écrit lui-même les couleurs d'écran, dans une texture comme à l'écran
-const writesDisplayColors = (material) => material.isShaderMaterial && !material.fragmentShader.includes('colorspace_fragment');
+const CONVERTS_COLORS = /colorspace_fragment|linearToOutputTexel/;
+export const writesDisplayColors = (material) => Boolean(material.isShaderMaterial) && !CONVERTS_COLORS.test(material.fragmentShader);
 const boxSize = new Vector3();
 const drawingBuffer = new Vector2();
 

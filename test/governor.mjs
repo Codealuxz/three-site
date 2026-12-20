@@ -1,4 +1,4 @@
-const { createQualityGovernor } = await import('../runtime.js');
+const { createQualityGovernor, writesDisplayColors } = await import('../runtime.js');
 const check = (label, ok) => { console.log(ok ? 'OK ' : 'ÉCHEC', label); if (!ok) process.exitCode = 1; };
 function simulate({ costs, seconds = 120, noise = 0, cap = 0, seed = 3, spike = null }) {
 	let s = seed; const rand = () => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s / 4294967296; };
@@ -52,3 +52,7 @@ check(`machine devenue durablement lente : image fixe quand même (après ${r.se
 // coûts réels relevés sur la scène très gourmande (ms GPU par niveau) : la synchro écran arrondit tout à 33 ms jusqu'au niveau 8
 r = simulate({ costs: [48, 44, 37, 34, 30, 26, 22, 19, 16, 14, 12], noise: 0.15 });
 check(`synchro écran qui masque les gains : atteint 60 FPS au niveau ${r.final} · ${r.timeline}`, r.final >= 8 && !r.fallback);
+// un shader pris à tort pour « déjà en couleurs d'écran » sort sombre et fluo dès que la résolution baisse
+const shader = (fragmentShader) => writesDisplayColors({ isShaderMaterial: true, fragmentShader });
+check('couleurs : shader maison avec colorspace_fragment ou linearToOutputTexel converti à l’agrandissement', !shader('#include <colorspace_fragment>') && !shader('gl_FragColor = linearToOutputTexel(c);'));
+check('couleurs : shader maison sans conversion recopié tel quel, matière three convertie', shader('gl_FragColor = c;') && !writesDisplayColors({ isMeshStandardMaterial: true }));
